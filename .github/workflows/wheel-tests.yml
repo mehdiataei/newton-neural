@@ -1,0 +1,95 @@
+name: Wheel Tests
+permissions:
+  contents: read
+
+# The wheel tests repeat the unit tests on the installed package, which takes about ten minutes per platform.
+# They run for tags, which mark the releases, and on request: from the Actions tab or with
+# `gh workflow run wheel-tests.yml --ref <branch or tag>`. A release workflow can call them before it publishes.
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+  workflow_call:
+
+jobs:
+  build-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43  # v2.22.3
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+        with:
+          version: "0.13.5"
+          prune-cache: true
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version-file: ".python-version"
+      - name: Build the wheel and the source distribution
+        run: uv build
+      # The versions of uv.lock as pip constraints, so that the wheel is tested with what the unit tests run on.
+      - name: Export the locked versions
+        run: >
+          uv export --locked --extra examples --no-emit-project --no-hashes
+          --output-file dist/constraints.txt
+      - name: Upload the distributions
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  wheel-tests:
+    name: wheel-tests (${{ matrix.os }})
+    needs: build-wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        include:
+          # PyPI has no CUDA build of PyTorch for Linux aarch64, so pip reads the locked one from the PyTorch index.
+          - os: ubuntu-24.04-arm
+            pip-index: --extra-index-url https://download.pytorch.org/whl/cu130
+          # The Windows wheel of PyTorch on PyPI is CPU-only, so pip reads the locked CUDA build from the PyTorch index.
+          - os: windows-latest
+            pip-index: --extra-index-url https://download.pytorch.org/whl/cu132
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43  # v2.22.3
+        with:
+          egress-policy: audit
+
+      # The repository is not checked out, so the tests can only import the installed wheel.
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Download the distributions
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: dist
+          path: dist
+      - name: Install the wheel with pip
+        shell: bash
+        run: |
+          wheel=$(ls dist/*.whl)
+          python -m pip install ${{ matrix.pip-index }} --constraint dist/constraints.txt "${wheel}[examples]"
+          python -m pip list
+      - name: Run the tests of the installed wheel
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          PYTHONFAULTHANDLER: "1"
+        run: |
+          python -c "import newton_neural; print(newton_neural.__version__, newton_neural.__file__)"
+          python -m newton_neural.tests

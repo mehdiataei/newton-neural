@@ -178,8 +178,11 @@ Continuous integration
      - Runs on PRs: ``uv lock --check``, ``ci.yml``, Sphinx HTML build (``-W``), up-to-date ``docs/api/``, and
        Sphinx doctests.
    * - ``ci.yml``
-     - Runs on PRs and pushes to ``main``: Ruff lint/format, ``lint-imports``, and CPU unit tests on Python 3.11 and
-       3.12.
+     - Runs on PRs and pushes to ``main``: Ruff lint/format, ``lint-imports``, and CPU unit tests on Linux
+       (``x86_64`` and ``aarch64``), macOS, and Windows with Python 3.11 and 3.12.
+   * - ``wheel-tests.yml``
+     - Runs on tags and on manual dispatch: builds the wheel, installs it with ``pip`` on the same four platforms,
+       and runs the unit tests from the installed package.
    * - ``pr_license_check.yml``
      - Verifies Apache-2.0 headers on Python files and CC-BY-4.0 headers on ``.rst`` files.
    * - ``changelog-preview.yml``

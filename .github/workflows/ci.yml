@@ -38,12 +38,15 @@ jobs:
         run: uv run --only-group dev lint-imports
 
   unit-tests:
-    name: unit-tests (Python ${{ matrix.python-version }})
+    name: unit-tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     strategy:
       fail-fast: false
       matrix:
+        # macos-15 is Apple Silicon; Intel Macs have no compatible Warp wheel.
+        # ubuntu-24.04-arm is Linux aarch64, which takes PyTorch from the CUDA index.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
         python-version: ["3.11", "3.12"]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -62,8 +65,9 @@ jobs:
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
         with:
           python-version: ${{ matrix.python-version }}
-      # A hosted runner has no GPU, so every test runs on the CPU.
+      # Hosted runners exercise CPU paths; CUDA paths need separate GPU validation.
+      # Resolve the viewer extra too, without requiring a display during the tests.
       - name: Run tests
         env:
           PYTHONFAULTHANDLER: "1"
-        run: uv run --python ${{ matrix.python-version }} -m newton_neural.tests
+        run: uv run --locked --extra examples --python ${{ matrix.python-version }} -m newton_neural.tests

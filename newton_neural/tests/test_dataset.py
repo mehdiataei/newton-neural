@@ -355,7 +355,8 @@ def test_writer_stores_the_frames_byte_for_byte(test: TestTrajectoryDataset, dev
             ],
         }
         test.assertEqual((path / "meta.json").read_text(), json.dumps(meta, indent=2))
-        files = {str(file.relative_to(path)): file.read_bytes() for file in path.rglob("*.npy")}
+        # The names are compared with forward slashes, which Windows does not use in a path.
+        files = {file.relative_to(path).as_posix(): file.read_bytes() for file in path.rglob("*.npy")}
         stored = {
             f"shard-{index:05d}/{name}.npy": data
             for index in range(shard_count)
