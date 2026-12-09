@@ -175,11 +175,11 @@ Continuous integration
    * - Workflow
      - Checks
    * - ``pr.yml``
-     - Runs on PRs: ``uv lock --check``, ``ci.yml``, Sphinx HTML build (``-W``), up-to-date ``docs/api/``, and
-       Sphinx doctests.
+     - Runs on PRs into ``main`` and ``release-*`` branches: ``uv lock --check``, ``ci.yml``, Sphinx HTML build
+       (``-W``), up-to-date ``docs/api/``, and Sphinx doctests.
    * - ``ci.yml``
-     - Runs on PRs and pushes to ``main``: Ruff lint/format, ``lint-imports``, and CPU unit tests on Linux
-       (``x86_64`` and ``aarch64``), macOS, and Windows with Python 3.11 and 3.12.
+     - Runs on PRs and on pushes to ``main`` and ``release-*`` branches: Ruff lint/format, ``lint-imports``, and
+       CPU unit tests on Linux (``x86_64`` and ``aarch64``), macOS, and Windows with Python 3.11 and 3.12.
    * - ``wheel-tests.yml``
      - Runs on tags and on manual dispatch: builds the wheel, installs it with ``pip`` on the same four platforms,
        and runs the unit tests from the installed package.
