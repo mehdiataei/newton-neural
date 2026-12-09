@@ -60,4 +60,4 @@ submodules are :mod:`newton_neural.models`, :mod:`newton_neural.data`, :mod:`new
    * - Name
      - Value
    * - ``__version__``
-     - ``0.1.0.dev0``
+     - ``0.2.0.dev0``

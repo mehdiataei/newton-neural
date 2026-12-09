@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "newton-neural"
-version = "0.1.0.dev0"
+version = "0.2.0.dev0"
 description = "Neural robot dynamics for the Newton physics engine. Learned models of how a robot moves, trained on data from a physics solver and run as Newton solvers."
 readme = "README.md"
 requires-python = ">=3.11"
