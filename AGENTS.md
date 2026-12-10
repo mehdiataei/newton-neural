@@ -32,6 +32,8 @@ This file adds what is specific to this repository.
   `compile` and `use_cuda_graph`. Each is switched on its own, and a solver and a stepper say what they run.
   A step never changes a setting of the process for longer than it runs.
 - Add a Towncrier fragment under `changelog/` for a user-facing change.
+- An AI agent or model never adds itself to a commit, neither as a co-author in a `Co-authored-by` line nor
+  in a `Signed-off-by` line. A commit carries only the names of the people responsible for it.
 
 ## Tests
 
