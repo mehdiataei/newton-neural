@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/_static/newton-neural-logo-dark.svg">
-    <img src="docs/_static/newton-neural-logo-light.svg" alt="newton-neural logo" width="360">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/newton-physics/newton-neural/main/docs/_static/newton-neural-logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/newton-physics/newton-neural/main/docs/_static/newton-neural-logo-light.svg" alt="newton-neural logo" width="360">
   </picture>
 </p>
 
@@ -73,7 +73,7 @@ A `FlashNeRD` model combines a `SystemArticulation` (describing the robot) with 
 The chart below compares single-GPU PPO training for Isaac Lab's ANYmal C flat-terrain walking task
 (`physics=newton_nerd`) using `FlashNeRD` versus MuJoCo Warp (reward evaluated on each policy's training physics):
 
-![PPO reward versus wall-clock time for ANYmal C walking on FlashNeRD and MuJoCo Warp](docs/_static/anymal_walk_reward.svg)
+![PPO reward versus wall-clock time for ANYmal C walking on FlashNeRD and MuJoCo Warp](https://raw.githubusercontent.com/newton-physics/newton-neural/main/docs/_static/anymal_walk_reward.svg)
 
 - **Simulation step speedup:** ~30x faster than MuJoCo Warp in FP16 (`precision="fp16"`) and 7–10x faster in IEEE
   FP32.
@@ -82,7 +82,8 @@ The chart below compares single-GPU PPO training for Isaac Lab's ANYmal C flat-t
 - **Transfer:** The policy trained on FlashNeRD walks and tracks velocity commands in MuJoCo Warp at matching speed,
   with a somewhat higher fall rate.
 
-See the [performance guide](docs/guide/performance.rst) for precision modes, compilation options, and benchmarking.
+See the [performance guide](https://newton-physics.github.io/newton-neural/latest/guide/performance.html) for
+precision modes, compilation options, and benchmarking.
 
 ## Scope and limitations
 
@@ -137,8 +138,9 @@ Add to another `uv` project:
 uv add "newton-neural @ git+https://github.com/newton-physics/newton-neural.git"
 ```
 
-See the [installation guide](docs/guide/installation.rst) for platform notes (including the PyTorch CUDA wheels
-for Linux `aarch64` and Windows), optional viewer dependencies, and tested versions.
+See the [installation guide](https://newton-physics.github.io/newton-neural/latest/guide/installation.html) for
+platform notes (including the PyTorch CUDA wheels for Linux `aarch64` and Windows), optional viewer dependencies,
+and tested versions.
 
 ## Quickstart
 
@@ -220,9 +222,11 @@ uv run --group docs sphinx-build -b html docs docs/_build/html
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions require a signed Contributor License Agreement (CLA).
+See [CONTRIBUTING.md](https://github.com/newton-physics/newton-neural/blob/main/CONTRIBUTING.md). Contributions
+require a signed Contributor License Agreement (CLA).
 
 ## License
 
-`newton-neural` is licensed under the [Apache License, Version 2.0](LICENSE.md). Its documentation is licensed under
-[CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/).
+`newton-neural` is licensed under the
+[Apache License, Version 2.0](https://github.com/newton-physics/newton-neural/blob/main/LICENSE.md). Its
+documentation is licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/).
