@@ -1,0 +1,1 @@
+Fix `PredictionFreeMotion` recording stale labels with Newton 1.9 and later, whose `SolverMuJoCo` skips MuJoCo Warp's `qacc_smooth` by default. The label source now makes the solver compute it and drops frame graphs the simulation recorded before.

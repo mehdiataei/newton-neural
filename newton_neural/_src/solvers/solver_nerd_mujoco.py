@@ -9,7 +9,6 @@ import os
 from typing import Any, ClassVar
 
 import newton
-import numpy as np
 import torch
 import warp as wp
 from newton.solvers import SolverBase, SolverMuJoCo
@@ -23,7 +22,7 @@ from ..models.stepper import NeRDStepper
 from ..predictions.prediction import PredictionFreeMotion
 from ..systems.articulation_binding import BindingArticulation, Pattern
 from .common import load_nerd, require_frame_step, warn_unseen_changes
-from .mujoco_staged_step import replace_mujoco_warp_step
+from .mujoco_free_acceleration import set_free_acceleration
 
 _UNSEEN_CHANGE = (
     "The model predicts the free motion of the robot with the {} it was trained on. A change to those of the "
@@ -35,11 +34,11 @@ _UNSEEN_CHANGE = (
 class SolverNeRDMuJoCo(SolverMuJoCo):
     """MuJoCo Warp solver with learned free-space joint accelerations for one fixed-base robot per world.
 
-    Overrides the robot's pre-constraint accelerations (``qacc_smooth``) inside MuJoCo Warp's staged step while
+    Sets the robot's pre-constraint accelerations (``qacc_smooth``) through MuJoCo Warp's control callback while
     MuJoCo Warp solves contacts, joint limits, and friction for robot and dynamic objects jointly. Requires a
-    :class:`~newton_neural.predictions.PredictionFreeMotion` model with ``contact_input=None``, MuJoCo Warp GPU
-    backend (``use_mujoco_cpu=False``), integrator in ``{"euler", "implicit", "implicitfast"}``,
-    ``enable_sleeping=False``, and ``use_speculative_contacts=False``.
+    :class:`~newton_neural.predictions.PredictionFreeMotion` model with ``contact_input=None``, the MuJoCo Warp
+    backend (``use_mujoco_cpu=False``), integrator in ``{"euler", "implicit", "implicitfast"}``, and
+    ``enable_sleeping=False``.
 
     On CUDA, caches CUDA graphs for the neural prediction stage per ``(state_in, control)`` object pair (warm up
     once before any outer ``wp.ScopedCapture``).
@@ -153,12 +152,9 @@ class SolverNeRDMuJoCo(SolverMuJoCo):
 
 
 def _free_acceleration_input(solver: SolverMuJoCo, binding: BindingArticulation) -> tuple[Tensor, Tensor]:
-    """Attach staged free-acceleration override to ``solver`` and return ``(free_acc_tensor, robot_dof_indices)``."""
+    """Attach the free-acceleration callback to ``solver`` and return ``(free_acc_tensor, robot_dof_indices)``."""
     model = solver.model
     dofs = binding.joint_dof_ids
-    mask = np.zeros(model.joint_dof_count, dtype=bool)
-    mask[dofs] = True
     free_acceleration = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
-    dof_mask = wp.array(mask, dtype=wp.bool, device=model.device)
-    replace_mujoco_warp_step(solver, free_acceleration, dof_mask)
+    set_free_acceleration(solver, free_acceleration, dofs)
     return wp.to_torch(free_acceleration), torch.as_tensor(dofs, device=wp.device_to_torch(model.device))

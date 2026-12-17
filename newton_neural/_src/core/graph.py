@@ -101,6 +101,13 @@ class GraphedWork:
                 self._graphs[key] = (capture.graph, arguments)
             wp.capture_launch(self._graphs[key][0], stream=stream)
 
+    def clear(self) -> None:
+        """Drop the cached CUDA graphs, so the next :meth:`run` of each argument tuple records ``work`` anew.
+
+        Call after changing a setting that ``work`` reads on the host, which a recorded graph keeps as it was.
+        """
+        self._graphs.clear()
+
     def _record(self, stream: wp.Stream, arguments: tuple[Any, ...]) -> None:
         """Execute ``work`` on the capturing ``stream`` using the private PyTorch memory pool."""
         with self._torch_on(stream), self._allocating_from_pool():

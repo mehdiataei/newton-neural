@@ -158,13 +158,29 @@ Requirements
 - Fixed-base articulation with revolute, prismatic, and fixed joints only.
 - Model uses :class:`~newton_neural.predictions.PredictionFreeMotion` with ``contact_input=None``.
 - MuJoCo Warp backend (``use_mujoco_cpu=False``), integrator in ``{"euler", "implicit", "implicitfast"}``,
-  ``enable_sleeping=False``, and ``use_speculative_contacts=False``.
+  ``enable_sleeping=False``, actuation enabled, and no other control callback on the MuJoCo Warp model.
+- Custom actuator callbacks of the MuJoCo Warp model (such as ``act_bias``) return the same forces when called
+  twice with the same state, because each step evaluates the actuator forces twice (see below).
+  Newton's speculative contacts (``use_speculative_contacts=True``) are supported.
 - ``dt == nerd.frame_dt`` on every ``step()`` call.
 
 How injection works inside MuJoCo Warp
 --------------------------------------
 
-:class:`SolverNeRDMuJoCo` replaces its instance's MuJoCo Warp step with the equivalent sequence of public MuJoCo Warp
-stage calls, inserting a Warp kernel between ``fwd_acceleration`` and ``solve`` that overwrites ``qacc_smooth`` on
-the robot's DOFs. Constructing the solver takes no step, so the first ``step()`` starts from the state it is given.
-The library's tests check that the staged sequence reproduces MuJoCo Warp's native step.
+MuJoCo Warp calls the control callback of its model in every step, after it computes positions and velocities and
+before it computes actuation and free accelerations. :class:`SolverNeRDMuJoCo` installs a callback that evaluates
+the actuator forces of the current state and sets the applied joint forces of the robot to
+
+.. code-block:: text
+
+    qfrc_applied = M·a - qfrc_passive + qfrc_bias - qfrc_actuator - Jᵀ·xfrc_applied
+
+where ``a`` is the predicted free acceleration. MuJoCo Warp then sums the smooth forces to ``M·a`` and finds the
+prediction as the robot's free acceleration, and its own step solves constraints and integrates. The prediction
+replaces the joint forces (``control.joint_f``) and body forces (``state.body_f``) applied to the robot, which a
+learned free motion already accounts for. The callback's actuator forces cancel those of the step only when both
+evaluations agree, so custom actuator callbacks must not keep state that changes between calls (the built-in
+actuators, such as position drives, are fine). Because the inertia couples the joints of a kinematic tree, the robot
+must not share a tree with other joints. Constructing the solver takes no step, so the first ``step()`` starts from the
+state it is given. The library's tests check that feeding MuJoCo Warp's own free acceleration back reproduces its
+native step.

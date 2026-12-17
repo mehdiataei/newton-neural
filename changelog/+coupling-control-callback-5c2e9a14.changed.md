@@ -1,0 +1,1 @@
+Set the robot's free acceleration in `SolverNeRDMuJoCo` through MuJoCo Warp's control callback instead of replacing the solver's MuJoCo Warp step, so the solver runs Newton's own step unchanged and now supports `use_speculative_contacts=True`. The prediction replaces joint and body forces applied to the robot, as before.

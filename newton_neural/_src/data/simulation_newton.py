@@ -110,6 +110,10 @@ class SimulationNewton(SimulationBase):
         if self.substep_count % 2:  # Odd substep count leaves final output in _next_state
             self.state, self._next_state = self._next_state, self.state
 
+    def clear_graphs(self) -> None:
+        """Drop the CUDA graphs of the frame, so the next frames record the solver's current settings."""
+        self._frame.clear()
+
     def _advance(self, state: newton.State, next_state: newton.State) -> None:
         """Execute ``substep_count`` ping-pong solver substeps plus collision detection."""
         dt = self.frame_dt / self.substep_count

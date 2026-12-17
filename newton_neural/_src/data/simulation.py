@@ -72,6 +72,13 @@ class SimulationBase(abc.ABC):
             world_mask: Optional boolean mask ``[world_count]`` (all worlds if ``None``).
         """
 
+    def clear_graphs(self) -> None:  # noqa: B027 (optional hook; simulations without graphs keep the no-op)
+        """Drop the CUDA graphs that :meth:`step` replays, so the next frames record the solver's current settings.
+
+        Call after changing a solver setting that the step reads on the host, such as an option of the MuJoCo Warp
+        model, which a recorded graph keeps as it was. Does nothing for a simulation without graphs.
+        """
+
     def state_bounds(self) -> dict[str, tuple[Tensor, Tensor]]:
         """Finite ``(low, high)`` bounds per ``STATE`` signal (defaults to :meth:`BindingBase.state_bounds`)."""
         return self.binding.state_bounds()

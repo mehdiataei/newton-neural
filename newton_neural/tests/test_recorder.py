@@ -423,6 +423,8 @@ def test_windows(test: TestTrajectoryRecorder, device: torch.device) -> None:
 def test_free_motion_label(test: TestTrajectoryRecorder, device: torch.device) -> None:
     """Record the free acceleration, which without contacts and limits is the velocity change over the step."""
     simulation = _arm_simulation(device, "mujoco", box=True)
+    for _ in range(3):  # record both frame graphs before the source asks MuJoCo Warp for the free acceleration
+        simulation.step()
     prediction = PredictionFreeMotion()
     source = prediction.source(simulation)
     test.assertTrue(source.after_step)

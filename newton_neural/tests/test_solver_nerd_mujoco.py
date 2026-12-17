@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for ``SolverNeRDMuJoCo``: staged-step parity, free-acc injection, box pushing, resets, and graphs."""
+"""Unit tests for ``SolverNeRDMuJoCo``: callback parity, free-acc injection, box pushing, resets, and graphs."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import warp as wp
 from newton.solvers import SolverMuJoCo
 
 from newton_neural import NewtonNeuralWarning
-from newton_neural._src.solvers import mujoco_staged_step as staged_module
+from newton_neural._src.solvers import mujoco_free_acceleration as callback_module
 from newton_neural._src.solvers import solver_nerd_mujoco as solver_module
 from newton_neural._src.solvers.solver_nerd_mujoco import SolverNeRDMuJoCo
 from newton_neural.data import SimulationNewton
@@ -103,7 +103,7 @@ def _run(
     """
     model = solver.model
     state_in, state_out = model.state(), model.state()
-    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd", "body_f"):
         getattr(state_in, name).assign(getattr(state, name))
     pipeline = newton.CollisionPipeline(model) if collide else None
     contacts = pipeline.contacts() if collide else None
@@ -123,6 +123,13 @@ def _newton_order(solver: SolverMuJoCo, values: wp.array) -> torch.Tensor:
     return ordered.view(newton_dof.shape[0], -1)
 
 
+def _compute_qacc_smooth(*solvers: SolverMuJoCo) -> None:
+    """Make MuJoCo Warp compute ``qacc_smooth``, which Newton 1.9 and later skip by default."""
+    for solver in solvers:
+        if hasattr(solver.mjw_model.opt, "run_qacc_smooth"):
+            solver.mjw_model.opt.run_qacc_smooth = True
+
+
 def _joints(state: newton.State, name: str = "joint_q") -> torch.Tensor:
     """A joint array of ``state`` with one row per world, ``[WORLD_COUNT, -1]``."""
     return wp.to_torch(getattr(state, name)).view(WORLD_COUNT, -1)
@@ -133,31 +140,48 @@ class TestSolverNeRDMuJoCo(unittest.TestCase):
 
 
 def test_replaced_acceleration_reproduces_mujoco(test: TestSolverNeRDMuJoCo, device: torch.device, box: bool) -> None:
-    """Reproduce MuJoCo's own step when the free acceleration it computed is fed back as the replacement."""
+    """Reproduce MuJoCo's own step when the free acceleration it computed is fed back as the replacement.
+
+    Covers every integrator the callback supports and, with the box, Newton's contacts with speculative contacts.
+    """
     model = (fixtures.arm_with_box_model if box else fixtures.arm_model)(WORLD_COUNT, device)
     system = SystemArticulation.from_model(model, "arm", control=("joint_f",))
     binding = system.bind(model, "arm")
-    for integrator in ("euler", "implicit", "implicitfast"):
+    options = [{"integrator": integrator} for integrator in ("euler", "implicit", "implicitfast")]
+    if box:
+        options.append({"use_mujoco_contacts": False, "use_speculative_contacts": True})
+    for option in options:
+        newton_contacts = not option.get("use_mujoco_contacts", True)
+        pipeline = newton.CollisionPipeline(model) if newton_contacts else None
         reference = SimulationNewton(
-            model, SolverMuJoCo(model, integrator=integrator), system, articulation="arm", frame_dt=FRAME_DT
+            model,
+            SolverMuJoCo(model, **option),
+            system,
+            articulation="arm",
+            frame_dt=FRAME_DT,
+            collision_pipeline=pipeline,
         )
         label = PredictionFreeMotion().source(reference)
-        solver = SolverMuJoCo(model, integrator=integrator)
+        solver = SolverMuJoCo(model, **option)
         free_acceleration, dofs = solver_module._free_acceleration_input(solver, binding)
-        test.assertIn("_mujoco_warp_step", vars(solver))
+        test.assertIsInstance(solver.mjw_model.callback.control, callback_module.FreeAccelerationCallback)
+        own_pipeline = newton.CollisionPipeline(model) if newton_contacts else None
+        contacts = own_pipeline.contacts() if newton_contacts else None
 
         reference.restart(fixtures.random_frames(system, WORLD_COUNT, device=device))
         state_in, state_out = model.state(), model.state()
         generator = torch.Generator().manual_seed(0)
         for _ in range(4):
-            state_in.joint_q.assign(reference.state.joint_q)
-            state_in.joint_qd.assign(reference.state.joint_qd)
+            for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                getattr(state_in, name).assign(getattr(reference.state, name))
+            if newton_contacts:
+                own_pipeline.collide(state_in, contacts)
             reference.step({"joint_f": torch.randn(WORLD_COUNT, system.actuated_count, generator=generator).to(device)})
             free_acceleration[dofs] = label.read()["joint_qdd_free"]
-            solver.step(state_in, state_out, reference.control, None, FRAME_DT)
+            solver.step(state_in, state_out, reference.control, contacts, FRAME_DT)
             for name in ("joint_q", "joint_qd"):
                 expected, found = getattr(reference.state, name).numpy(), getattr(state_out, name).numpy()
-                np.testing.assert_allclose(found, expected, rtol=1e-5, atol=3e-5, err_msg=f"{integrator} {name}")
+                np.testing.assert_allclose(found, expected, rtol=1e-5, atol=3e-5, err_msg=f"{option} {name}")
         test.assertGreater(free_acceleration[dofs].abs().max().item(), 10.0)
 
 
@@ -166,10 +190,14 @@ def test_prediction_replaces_robot_rows(test: TestSolverNeRDMuJoCo, device: torc
     model = fixtures.arm_with_box_model(WORLD_COUNT, device)
     nerd = _nerd(device)
     solver = SolverNeRDMuJoCo(model, nerd, articulation="arm")
-    test.assertIn("_mujoco_warp_step", vars(solver))  # the solver's own stages of MuJoCo Warp's step
+    test.assertIsInstance(solver.mjw_model.callback.control, callback_module.FreeAccelerationCallback)
     plain = SolverMuJoCo(model)
+    _compute_qacc_smooth(solver, plain)
     state, control = _random_state(model, nerd.system), model.control()
     wp.to_torch(control.joint_target_q).normal_()
+    # Applied joint and body forces on the robot are part of its learned free motion, so the prediction replaces them.
+    wp.to_torch(control.joint_f)[solver._dofs.flatten()] = 5.0
+    wp.to_torch(state.body_f)[wp.to_torch(solver.binding.body_ids).long().flatten()] = 2.0
 
     frames = solver.binding.read_state(state) | solver.binding.read_control(control)
     with torch.no_grad():
@@ -179,37 +207,14 @@ def test_prediction_replaces_robot_rows(test: TestSolverNeRDMuJoCo, device: torc
 
     found, mujoco = _newton_order(solver, solver.mjw_data.qacc_smooth), _newton_order(plain, plain.mjw_data.qacc_smooth)
     # The box is first in every world and falls freely. The arm's eight degrees of freedom follow.
-    torch.testing.assert_close(found[:, 6:], prediction, rtol=1e-4, atol=1e-4)
+    # The callback cancels the body forces (about 20 N·m on the arm's joints) in float32, and the light fingers'
+    # inertia turns the rounding into a few 1e-4 rad/s^2.
+    torch.testing.assert_close(found[:, 6:], prediction, rtol=1e-4, atol=1e-3)
     torch.testing.assert_close(found[:, :6], mujoco[:, :6], rtol=1e-5, atol=1e-5)
     test.assertGreater((found[:, 6:] - mujoco[:, 6:]).abs().max().item(), 1.0)
     velocity, own_velocity = _joints(learned, "joint_qd"), _joints(own, "joint_qd")
     test.assertGreater((velocity[:, 6:] - own_velocity[:, 6:]).abs().max().item(), 1e-3)
     torch.testing.assert_close(velocity[:, :6], own_velocity[:, :6], rtol=1e-5, atol=1e-5)
-
-
-def test_staged_step_reproduces_mujoco(test: TestSolverNeRDMuJoCo, device: torch.device) -> None:
-    """Reproduce MuJoCo Warp's own step with its stages while no free acceleration is replaced."""
-    model = fixtures.arm_with_box_model(WORLD_COUNT, device)
-    state, control = _random_state(model, SystemArticulation.from_model(model, "arm")), model.control()
-    wp.to_torch(control.joint_target_q).normal_()
-    replacement = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
-    mask = wp.zeros(model.joint_dof_count, dtype=wp.bool, device=model.device)
-    for options in ({}, {"use_mujoco_contacts": False}, {"integrator": "implicit"}):
-        staged, plain = SolverMuJoCo(model, **options), SolverMuJoCo(model, **options)
-        staged_module.replace_mujoco_warp_step(staged, replacement, mask)
-        collide = not options.get("use_mujoco_contacts", True)
-        found = _run(staged, state, 4, control, collide=collide)
-        expected = _run(plain, state, 4, control, collide=collide)
-        for name in ("joint_q", "joint_qd"):
-            np.testing.assert_allclose(
-                getattr(found, name).numpy(),
-                getattr(expected, name).numpy(),
-                rtol=1e-4,
-                atol=1e-5,
-                err_msg=f"{options} {name}",
-            )
-        moved = found.joint_q.numpy() - state.joint_q.numpy()
-        test.assertGreater(np.abs(moved).max(), 1e-3)
 
 
 def test_construction_takes_no_step(test: TestSolverNeRDMuJoCo, device: torch.device) -> None:
@@ -223,33 +228,44 @@ def test_construction_takes_no_step(test: TestSolverNeRDMuJoCo, device: torch.de
     test.assertAlmostEqual(_joints(_run(solver, state, 1))[0, 1].item(), 0.5, delta=1e-2)
 
 
-def test_staged_step_guard(test: TestSolverNeRDMuJoCo, device: torch.device) -> None:
-    """Install MuJoCo Warp's stages under the options they can run and refuse the others."""
+def test_callback_guard(test: TestSolverNeRDMuJoCo, device: torch.device) -> None:
+    """Install the free acceleration callback under the options it can run and refuse the others."""
     model = fixtures.arm_with_box_model(WORLD_COUNT, device)
+    dofs = SystemArticulation.from_model(model, "arm").bind(model, "arm").joint_dof_ids
 
-    def replace(model: newton.Model = model, **options) -> SolverMuJoCo:
-        solver = SolverMuJoCo(model, **options)
+    def install(model: newton.Model = model, dofs=dofs, solver: SolverMuJoCo | None = None, **options) -> SolverMuJoCo:
+        solver = solver or SolverMuJoCo(model, **options)
         replacement = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
-        mask = wp.zeros(model.joint_dof_count, dtype=wp.bool, device=model.device)
-        staged_module.replace_mujoco_warp_step(solver, replacement, mask)
+        callback_module.set_free_acceleration(solver, replacement, dofs)
         return solver
 
-    for options in ({}, {"use_mujoco_contacts": False}, {"integrator": "implicit"}):
-        test.assertIn("_mujoco_warp_step", vars(replace(**options)))
-    with (
-        mock.patch.object(staged_module, "STAGES", (*staged_module.STAGES, "no_such_stage")),
-        test.assertRaisesRegex(RuntimeError, "no function no_such_stage"),
+    for options in (
+        {},
+        {"use_mujoco_contacts": False},
+        {"integrator": "euler"},
+        {"integrator": "implicit"},
+        {"use_mujoco_contacts": False, "use_speculative_contacts": True},
     ):
-        replace()
+        control = install(**options).mjw_model.callback.control
+        test.assertIsInstance(control, callback_module.FreeAccelerationCallback)
     with test.assertRaisesRegex(ValueError, "integration"):
-        replace(integrator="rk4")
-    with test.assertRaisesRegex(ValueError, "speculative"):
-        replace(use_mujoco_contacts=False, use_speculative_contacts=True)
+        install(integrator="rk4")
     with test.assertRaisesRegex(ValueError, "sleep"):
-        replace(enable_sleeping=True)
+        install(enable_sleeping=True)
+    with test.assertRaisesRegex(ValueError, "already has a control callback"):
+        install(solver=install())
+    import mujoco_warp
+
+    solver = SolverMuJoCo(model)
+    solver.mjw_model.opt.disableflags |= int(mujoco_warp.DisableBit.ACTUATION)
+    with test.assertRaisesRegex(ValueError, "actuation"):
+        install(solver=solver)
+    # The arm is one kinematic tree, so a free acceleration of only some of its joints cannot be set.
+    with test.assertRaisesRegex(ValueError, "kinematic tree"):
+        install(dofs=dofs[:, :1])
     if device.type == "cpu":
         with test.assertRaisesRegex(ValueError, "use_mujoco_cpu"):
-            replace(fixtures.arm_model(1, device), use_mujoco_cpu=True)  # this backend steps one world
+            install(fixtures.arm_model(1, device), use_mujoco_cpu=True)  # this backend steps one world
 
 
 def test_refuses_what_it_cannot_run(test: TestSolverNeRDMuJoCo, device: torch.device) -> None:
@@ -278,8 +294,8 @@ def test_refuses_what_it_cannot_run(test: TestSolverNeRDMuJoCo, device: torch.de
     if device.type == "cpu":
         with test.assertRaisesRegex(ValueError, "use_mujoco_cpu"):
             SolverNeRDMuJoCo(fixtures.arm_model(1, device), nerd, use_mujoco_cpu=True)
-    with test.assertRaisesRegex(ValueError, "speculative"):
-        SolverNeRDMuJoCo(model, nerd, use_mujoco_contacts=False, use_speculative_contacts=True)
+    # Speculative contacts run MuJoCo Warp's step in two parts, and the first part calls the callback.
+    SolverNeRDMuJoCo(model, nerd, use_mujoco_contacts=False, use_speculative_contacts=True)
 
     solver = SolverNeRDMuJoCo(model, nerd)
     state = model.state()
@@ -597,9 +613,8 @@ for _collide in (False, True):
     )
 for _function in (
     test_prediction_replaces_robot_rows,
-    test_staged_step_reproduces_mujoco,
     test_construction_takes_no_step,
-    test_staged_step_guard,
+    test_callback_guard,
     test_refuses_what_it_cannot_run,
     test_loads_checkpoint,
     test_keeps_robot_constraints,
