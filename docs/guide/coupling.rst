@@ -10,12 +10,12 @@ Choose the solver that matches the quantity your model predicts.
 
 * :class:`SolverNeRD` predicts the next robot state. By default it leaves other bodies
   untouched. For a floating robot you can add a single exchange of contact impulses
-  with a free object or use Newton's iterative contact solver.
+  with free objects or use Newton's iterative contact solver.
 * :class:`SolverNeRDMuJoCo` predicts free accelerations for a fixed-base robot.
   MuJoCo Warp solves constraints and integrates the whole scene.
 
-Couple a state prediction to an object
----------------------------------------
+Couple a state prediction to free objects
+-----------------------------------------
 
 Start with a :class:`~newton_neural.predictions.PredictionStateIncrement` checkpoint
 trained on the robot alone. The predicted base pose, joint positions and velocities
@@ -33,8 +33,10 @@ Single exchange
 ^^^^^^^^^^^^^^^
 
 With Newton's experimental ``FloatingBaseCoupling``, each world has one robot and
-one free object. The object can have multiple collision shapes. Its mass and inertia,
-the robot topology and gravity must be the same across worlds.
+one or more free objects. Each object can have multiple collision shapes. Replicated
+worlds must share the robot topology and the number of free objects. Object
+masses and inertias can vary by world. The robot and its gravity must match
+the checkpoint.
 
 .. code-block:: python
 
@@ -57,13 +59,23 @@ the first stage of the object solve can run alongside prediction. To provide you
 contacts, omit both ``collision_pipeline`` and ``overlap_inference`` and pass unreduced
 contacts from ``state_in`` to ``step``.
 
-MuJoCo Warp advances only the object. Newton uses the predicted motion of each
-contact point in the object solve. It applies the opposite impulse to the predicted
-robot, accounting for motion of the whole robot and treating the joints along the
+MuJoCo Warp advances the objects together, including contacts between them and
+applied body forces. Newton uses the predicted motion of each robot contact point
+in the solve. It applies the opposite impulse to the predicted robot, accounting
+for motion of the whole robot and treating the joints along the
 contact path independently. A final translation of the robot reduces residual
 overlap. This is an approximation, especially for simultaneous contacts. It does
 not enforce joint limits on the correction. The corrected state is the input to
 the next frame. Without an object impulse the robot keeps its original prediction.
+
+After changing object masses or inertias between episodes, call
+``solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)``.
+This updates MuJoCo Warp's object properties. The predictor still uses the robot
+dynamics it learned during training.
+
+To check the collision and solver capacities, request ``solver.ObservableKind.OVERFLOW``.
+Its per-world flags follow ``newton.solvers.SolverMuJoCo.OverflowBits`` and MuJoCo Warp.
+This is separate from ``CONTACT_ROW_OVERFLOW``, which counts dropped sensor rows.
 
 Iterative exchange
 ^^^^^^^^^^^^^^^^^^

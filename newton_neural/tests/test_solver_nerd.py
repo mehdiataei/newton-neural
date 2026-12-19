@@ -9,7 +9,6 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
-from unittest import mock
 
 import newton
 import numpy as np
@@ -744,16 +743,27 @@ def test_fast_coupling(test: unittest.TestCase, device: torch.device) -> None:
         collision_pipeline=newton.CollisionPipeline(model, speculative_contact_gap_max=0.08),
         overlap_inference=True,
     )
-    obs = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=solver.contacts)
+    obs = solver.observables(
+        {solver.ObservableKind.CONTACT_F, solver.ObservableKind.OVERFLOW}, contacts=solver.contacts
+    )
     state = model.state()
     for hit in (0, 1, 0):
+        if hit == 1:
+            # Change both objects after graph capture. The same graph must read the updated masses.
+            boxes = slice(None, None, model.body_count // 2)
+            wp.to_torch(model.body_mass)[boxes] *= 2
+            wp.to_torch(model.body_inertia)[boxes] *= 2
+            with test.assertWarns(NewtonNeuralWarning):
+                solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
         solver.reset(state)
         q = wp.to_torch(state.joint_q).view(2, -1)
         v = wp.to_torch(state.joint_qd).view(2, -1)
         q[hit, :3] = q[hit, 7:10] + torch.tensor([0.416, 0.0, 0.0], device=device)
         v[:, 0] = -2.0
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        obs.overflow.fill_(-1)
         solver.step(state, state, None, None, FRAME_DT, observables=obs)
+        np.testing.assert_array_equal(obs.overflow.numpy(), [0, 0, 0])
         test.assertGreater(v[hit, 0].item(), -2.0)
         test.assertLess(v[hit, 6].item(), 0)
         test.assertEqual(v[1 - hit, 0].item(), -2.0)
@@ -768,6 +778,23 @@ def test_fast_coupling(test: unittest.TestCase, device: torch.device) -> None:
         signs = (a == box).astype(float) - (b == box)
         impulse = FRAME_DT * (signs @ obs.contact_f.numpy()[:n, 0])
         test.assertAlmostEqual(impulse, model.body_mass.numpy()[box] * (v[hit, 0].item() + 2.0), places=4)
+
+
+def test_coupling_endpoint_mass(test: unittest.TestCase, device: torch.device) -> None:
+    """Only a valid body in the coupled entry should have a finite positive effective mass."""
+    model = fixtures.quadruped_model(1, device)
+    view = coupled.ModelView(model, "robot")
+    solver = SolverNeRD(view, _stationary_quadruped(device), compile=False)
+    body, particle = solver.EndpointKind.BODY, solver.EndpointKind.PARTICLE
+    kinds = wp.array([body, body, particle, body], dtype=int, device=model.device)
+    ids = wp.array([0, -1, 0, model.body_count], dtype=int, device=model.device)
+    offsets = wp.zeros(4, dtype=wp.vec3, device=model.device)
+    mass = wp.empty(4, dtype=float, device=model.device)
+    solver.coupling_eval_effective_mass(kinds, ids, offsets, mass)
+    values = mass.numpy()
+    test.assertTrue(np.isfinite(values[0]))
+    test.assertGreaterEqual(values[0], model.body_mass.numpy()[0])
+    np.testing.assert_array_equal(values[1:], 0.0)
 
 
 def test_admm_coupling(test: unittest.TestCase, device: torch.device) -> None:
@@ -801,15 +828,13 @@ def test_admm_coupling(test: unittest.TestCase, device: torch.device) -> None:
     q[0, :3] = q[0, 7:10] + torch.tensor([0.399, 0.0, 0.0], device=device)
     wp.to_torch(state.joint_qd).view(2, -1)[:, 0] = -2.0
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-    pipeline.collide(state, contacts, dt=FRAME_DT)
     stepper = solver.solver("robot").stepper
     control = model.control()
-    with mock.patch.object(stepper, "step", wraps=stepper.step) as predict:
-        solver.step(state, result, control, contacts, FRAME_DT)
-        test.assertEqual(predict.call_count, 1)
-        pipeline.collide(result, contacts, dt=FRAME_DT)
-        solver.step(result, state, control, contacts, FRAME_DT)
-        test.assertEqual(predict.call_count, 2)
+    for frame, (source, target) in enumerate(((state, result), (result, state)), start=1):
+        pipeline.collide(source, contacts, dt=FRAME_DT)
+        solver.step(source, target, control, contacts, FRAME_DT)
+        # Restarts must not advance the actual per-world history of the model.
+        test.assertTrue((stepper.export_history()["step"] == frame).all())
     v = result.joint_qd.numpy().reshape(2, -1)
     test.assertGreater(v[0, 0], -2.0)
     test.assertLess(v[0, 6], 0.0)
@@ -862,6 +887,7 @@ for layout, same_state in (("two_states", False), ("in_place", True)):
     )
 for function in (
     test_admm_coupling,
+    test_coupling_endpoint_mass,
     test_fast_coupling,
     test_model_control,
     test_repr,
