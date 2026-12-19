@@ -136,6 +136,15 @@ def quadruped_model(world_count: int, device: torch.device | str) -> newton.Mode
     return _replicated(robot, world_count, device)
 
 
+def quadruped_with_box_model(world_count: int, device: torch.device | str) -> newton.Model:
+    """Return replicated worlds with a free 8 kg box before the floating-base quadruped."""
+    robot = newton.ModelBuilder()
+    box = robot.add_body(xform=wp.transform((0.46, 0.0, 1.2), wp.quat_identity()), label="box")
+    robot.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
+    add_quadruped(robot)
+    return _replicated(robot, world_count, device)
+
+
 def arm_model(world_count: int, device: torch.device | str) -> newton.Model:
     """Return ``world_count`` replicated fixed-base arms above a ground plane."""
     robot = newton.ModelBuilder()

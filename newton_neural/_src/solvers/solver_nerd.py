@@ -8,13 +8,15 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import newton
 import numpy as np
 import torch
 import warp as wp
+from newton.actuators import JointSpaceResponse
 from newton.solvers import SolverBase
+from newton.solvers.experimental.coupled import CouplingInterface, ModelView
 
 from ..contacts.kinematics import contact_gap
 from ..core.graph import GraphedWork
@@ -22,8 +24,11 @@ from ..core.precision import Precision
 from ..core.stream import torch_on_warp_stream
 from ..models.nerd import NeRDBase
 from ..models.stepper import NeRDStepper
-from ..systems.articulation_binding import Pattern, reset_mask_entries
+from ..systems.articulation_binding import BindingArticulation, Pattern, reset_mask_entries
 from .common import load_nerd, require_frame_step, warn_unseen_changes
+
+if TYPE_CHECKING:
+    from newton.solvers.experimental.coupled import FloatingBaseCoupling
 
 _UNSEEN_CHANGE = (
     "The model does not see changes of {} in the Newton model. It moves the robot as in the data it was "
@@ -32,13 +37,13 @@ _UNSEEN_CHANGE = (
 """Warning template for Newton model mutations not observed by trained network weights."""
 
 
-class SolverNeRD(SolverBase):
+class SolverNeRD(SolverBase, CouplingInterface):
     """Drop-in :class:`newton.solvers.SolverBase` stepping one robot per world with an integrating neural model.
 
     Each step reads robot joint state and controls, updates the optional contact sensor, runs the compiled
-    :class:`NeRDStepper`, writes the next joint state (preserving non-robot bodies unchanged), and refreshes body
-    transforms with ``newton.eval_fk``. Requires ``dt == nerd.frame_dt`` and caller-supplied ``contacts`` whenever
-    required by the contact input or ``CONTACT_F``.
+    :class:`NeRDStepper`, writes the next joint state (preserving other bodies by default), and refreshes body
+    transforms with ``newton.eval_fk``. Requires ``dt == nerd.frame_dt``. Pass a collision pipeline or supply
+    ``contacts`` whenever required by the contact input, rigid body coupling or ``CONTACT_F``.
 
     On CUDA, caches up to 16 CUDA graphs keyed by ``(state_in, state_out, control, contacts, observables)`` object
     identities; reuse buffer objects across steps. Supports external ``wp.ScopedCapture`` (``THREAD_LOCAL`` and
@@ -51,9 +56,17 @@ class SolverNeRD(SolverBase):
         precision: Override :class:`Precision` (defaults to ``nerd.precision``).
         use_cuda_graph: Replay steps from CUDA graphs on CUDA devices (default ``True``).
         compile: Compile the model step via ``torch.compile`` (defaults to ``True`` on CUDA).
+        collision_pipeline: Detect contacts on the input state inside each step. With this option pass
+            ``contacts=None`` to ``step`` and read the results from ``solver.contacts``.
+        overlap_inference: Run the owned collision pipeline concurrently with neural prediction on CUDA.
+            The predictions must be independent of those contacts. On CPU the two operations run in sequence.
+        coupling: Newton's optional floating-base coupling. MuJoCo Warp advances one free body
+            per world and the reaction corrects the robot prediction. For iterative ADMM instead,
+            build this solver on the robot's model view and leave this argument unset.
 
     Attributes:
         nerd: Loaded model on ``model.device``.
+        coupling: Rigid body contact settings, or ``None`` when the solver advances only the robot.
         binding: :class:`~newton_neural.systems.BindingArticulation` locating the robot in ``model``.
         stepper: :class:`NeRDStepper` owning per-world streaming history.
         use_cuda_graph: Active CUDA graph replay flag (``False`` on CPU).
@@ -74,7 +87,8 @@ class SolverNeRD(SolverBase):
         frame. The magnitude follows the contact stiffness ``ke`` of the two shapes, which has no part in the
         dynamics the model learned, so it is not calibrated against the load. Read the estimate as an indicator of
         contact and for its direction. It keeps contact sensors and RL contact rewards working and is not meant
-        for force control.
+        for force control. With a coupling, rows touching the free body report the solver's impulse
+        divided by the model frame duration, including friction.
         """
 
         contact_row_overflow: wp.array[wp.int32] | None = SolverBase.Observables.field(  # noqa: RUF009
@@ -84,6 +98,7 @@ class SolverNeRD(SolverBase):
 
     SUPPORTED_OBSERVABLES = frozenset({SolverBase.ObservableKind.CONTACT_F, ObservableKind.CONTACT_ROW_OVERFLOW})
 
+    supports_collision_pipeline = True
     supports_body_pair_reduced_contacts = False
     """Contact rows and estimated contact forces read the gap between the two surfaces. A collision pipeline with
     body pair reduction stores another separation for the contacts it keeps, so a step that reads the contacts
@@ -117,8 +132,11 @@ class SolverNeRD(SolverBase):
         precision: Precision | str | None = None,
         use_cuda_graph: bool = True,
         compile: bool | None = None,
+        collision_pipeline: newton.CollisionPipeline | None = None,
+        overlap_inference: bool = False,
+        coupling: FloatingBaseCoupling | None = None,
     ) -> None:
-        super().__init__(model)
+        super().__init__(model, collision_pipeline=collision_pipeline)
         nerd = load_nerd(nerd, wp.device_to_torch(model.device))
         if not nerd.prediction.integrates:
             raise ValueError(
@@ -127,8 +145,27 @@ class SolverNeRD(SolverBase):
             )
         self.nerd = nerd
         self.binding = nerd.system.bind(model, articulation)
+        contact_input = nerd.contact_input
+        entry = isinstance(model, ModelView)
+        coupled = entry or coupling is not None
+        if entry and (coupling is not None or collision_pipeline is not None):
+            raise ValueError("A coupled solver entry uses Newton's outer collision pipeline and contact solver")
+        if overlap_inference and collision_pipeline is None:
+            raise ValueError("overlap_inference requires a solver-owned collision_pipeline")
+        if (overlap_inference or coupled) and contact_input is not None and contact_input.reads_contacts:
+            raise ValueError("Coupling and overlapping inference require a model independent of the collision pipeline")
+        if coupled and not isinstance(self.binding, BindingArticulation):
+            raise TypeError("Two-way coupling requires an articulation")
         self.stepper = NeRDStepper(nerd, self.binding.world_count, precision=precision, compile=compile)
-        self._sensor = None if nerd.contact_input is None else nerd.contact_input.sensor(model, self.binding)
+        self._collision_stream = wp.Stream(model.device) if overlap_inference and model.device.is_cuda else None
+        self.coupling = coupling
+        self._coupling = coupling.bind(model, self.binding.root_joint_ids) if coupling is not None else None
+        self._response = None
+        if entry:
+            with torch_on_warp_stream(self.stepper.device):
+                self._response = _WrenchResponse(model, self.binding, nerd.frame_dt)
+        self._iteration_restart = False
+        self._sensor = None if contact_input is None else contact_input.sensor(model, self.binding)
         # Fallback control handle aliasing model's default control arrays when caller passes control=None.
         self._model_control = model.control(clone_variables=False)
         self.use_cuda_graph = use_cuda_graph and model.device.is_cuda
@@ -144,7 +181,9 @@ class SolverNeRD(SolverBase):
         self._articulation_entry = torch.as_tensor(reset_mask_entries(model, model.articulation_world), device=device)
 
     def __repr__(self) -> str:
-        return f"{type(self).__name__}({self.stepper!r}, use_cuda_graph={self.use_cuda_graph})"
+        overlap = ", overlap_inference=True" if self._collision_stream is not None else ""
+        coupling = f", coupling={self.coupling!r}" if self.coupling is not None else ""
+        return f"{type(self).__name__}({self.stepper!r}, use_cuda_graph={self.use_cuda_graph}{overlap}{coupling})"
 
     @property
     def supported_observables(self) -> frozenset[str]:
@@ -175,6 +214,27 @@ class SolverNeRD(SolverBase):
             )
         return observables
 
+    def coupling_notify_input_state_update(
+        self, state: newton.State, flags: int, *, iteration_restart: bool = False, dt: float = 0.0
+    ) -> None:
+        """Reuse the free prediction on ADMM restarts, advancing network history only once per frame."""
+        # A force-only notification follows the state update and must preserve the restart flag.
+        if int(flags) & int(newton.StateFlags.BODY_Q):
+            self._iteration_restart = iteration_restart and dt > 0.0
+
+    def coupling_eval_effective_mass(
+        self,
+        endpoint_kind: wp.array[int],
+        endpoint_index: wp.array[int],
+        endpoint_local_pos: wp.array[wp.vec3],
+        out: wp.array[float],
+    ) -> None:
+        """Weight ADMM body contacts by the articulated mass at the link COM in the reference pose."""
+        if self._response is None:
+            return super().coupling_eval_effective_mass(endpoint_kind, endpoint_index, endpoint_local_pos, out)
+        with torch_on_warp_stream(self.stepper.device):
+            torch.index_select(self._response.mass, 0, wp.to_torch(endpoint_index), out=wp.to_torch(out))
+
     def step(
         self,
         state_in: newton.State,
@@ -191,14 +251,23 @@ class SolverNeRD(SolverBase):
             state_in: Input state (body transforms must be up to date).
             state_out: Output state (may alias ``state_in``).
             control: Controls (defaults to ``model``'s control arrays if ``None``).
-            contacts: Contacts for ``state_in``, required and unreduced if the contact input reads contacts or
-                ``CONTACT_F`` is requested. A step that reads no contacts takes any.
+            contacts: Contacts for ``state_in``, or ``None`` with an owned collision pipeline. Supply unreduced
+                contacts for rigid body coupling, a contact input that reads them or a ``CONTACT_F`` request.
             dt: Step duration [s] (must match ``nerd.frame_dt``).
             observables: Optional preallocated :class:`Observables` container.
         """
         require_frame_step(self.nerd, dt)
+        detect = False
+        if self.collision_pipeline is not None:
+            contacts = self._resolve_step_contacts(contacts)
+            frequency = self._resolved_collision_frequency_type(self.CollisionSlot.RIGID)
+            if frequency not in (self.CollisionFrequencyType.NONE, self.CollisionFrequencyType.PRE_INIT):
+                raise ValueError("SolverNeRD supports one collision query per frame, before integration")
+            detect = frequency == self.CollisionFrequencyType.PRE_INIT
         contact_input = self.nerd.contact_input
         reads_contacts = contact_input is not None and contact_input.reads_contacts
+        if self._coupling is not None and contacts is None:
+            raise ValueError("rigid body coupling requires collision detection on state_in and its contacts")
         if contacts is None and reads_contacts:
             raise ValueError(
                 f"{type(contact_input).__name__} reads the contacts of the collision detector, and the step was "
@@ -207,9 +276,14 @@ class SolverNeRD(SolverBase):
             )
         self.validate_observables(observables, contacts)
         # Contact rows and force estimates both read the gap between the surfaces, which reduced contacts lack.
-        if reads_contacts or (observables is not None and self.ObservableKind.CONTACT_F in observables.kinds):
+        if (
+            self._coupling is not None
+            or reads_contacts
+            or (observables is not None and self.ObservableKind.CONTACT_F in observables.kinds)
+        ):
             self._require_unreduced_contacts(contacts)
-        self._work.run(state_in, state_out, self._model_control if control is None else control, contacts, observables)
+        control = self._model_control if control is None else control
+        self._work.run(state_in, state_out, control, contacts, observables, detect, self._iteration_restart)
 
     @torch.inference_mode()  # Keep torch.compile specialization consistent across all calls
     def _advance(
@@ -219,25 +293,45 @@ class SolverNeRD(SolverBase):
         control: newton.Control,
         contacts: newton.Contacts | None,
         observables: SolverNeRD.Observables | None,
+        detect: bool,
+        restart: bool,
     ) -> None:
         """Graph-safe single step (zero host syncs after warm-up)."""
         binding, sensor, model = self.binding, self._sensor, self.model
         requested = frozenset() if observables is None else observables.kinds
-
-        frames = {**binding.read_state(state_in), **binding.read_control(control)}
-        if sensor is not None:
-            frames.update(sensor.update(state_in, contacts))
-        if self.ObservableKind.CONTACT_F in requested:
-            # Estimate forces from state_in before in-place FK overwrites body_q.
-            self._estimate_contact_forces(state_in, contacts, observables.contact_f)
-
-        following = self.stepper.step(frames)
-        if state_out is not state_in:
-            # Preserve non-robot joints when stepping between distinct state buffers.
-            wp.copy(state_out.joint_q, state_in.joint_q)
-            wp.copy(state_out.joint_qd, state_in.joint_qd)
-        binding.write_state(state_out, following)
+        forces = observables.contact_f if self.ObservableKind.CONTACT_F in requested else None
+        stream = self._collision_stream
+        response = self._response
+        if response is None or not restart:
+            try:
+                # A None stream leaves all operations on the caller's stream.
+                with wp.ScopedStream(stream, sync_enter=True, sync_exit=False):
+                    if detect:
+                        self._run_rigid_collision(state_in, dt=self.nerd.frame_dt)
+                    if forces is not None:
+                        self._estimate_contact_forces(state_in, contacts, forces)
+                    if self._coupling is not None:
+                        self._coupling.prepare(state_in, contacts, self.nerd.frame_dt, contact_f=forces)
+                frames = {**binding.read_state(state_in), **binding.read_control(control)}
+                if sensor is not None:
+                    frames.update(sensor.update(state_in, contacts if stream is None else None))
+                following = self.stepper.step(frames)
+            finally:
+                # Join before an in-place write can overwrite poses still read by collision detection.
+                if stream is not None:
+                    wp.get_stream(model.device).wait_stream(stream)
+            if response is not None:
+                response.refresh(state_in)
+            elif state_out is not state_in and self._coupling is None:
+                # Only standalone prediction leaves other joints untouched.
+                wp.copy(state_out.joint_q, state_in.joint_q)
+                wp.copy(state_out.joint_qd, state_in.joint_qd)
+            binding.write_state(state_out if response is None else response.prediction, following)
+        if response is not None:
+            response.apply(state_in, state_out, self.nerd.frame_dt)
         newton.eval_fk(model, state_out.joint_q, state_out.joint_qd, state_out)
+        if self._coupling is not None:
+            self._coupling.advance(state_out)
 
         if self.ObservableKind.CONTACT_ROW_OVERFLOW in requested:
             wp.copy(observables.contact_row_overflow, sensor.overflow)
@@ -294,6 +388,7 @@ class SolverNeRD(SolverBase):
         """
         with torch_on_warp_stream(self.stepper.device):
             super().reset(state, world_mask, flags)
+            self._iteration_restart = False
             model = self.model
             if world_mask is None:
                 worlds = torch.ones(model.world_count + 1, dtype=torch.bool, device=self.stepper.device)
@@ -319,6 +414,120 @@ class SolverNeRD(SolverBase):
     def notify_model_changed(self, flags: newton.ModelFlags | int) -> None:
         """Emit one-time :class:`NewtonNeuralWarning` for any changed :attr:`UNSEEN_MODEL_CHANGES` flags."""
         self._warned_changes = warn_unseen_changes(self.UNSEEN_MODEL_CHANGES, int(flags), self._warned_changes)
+
+
+class _WrenchResponse:
+    """Map a coupled solver's body wrenches to corrections of a single cached prediction.
+
+    A Newton model view contains one robot per world. The Jacobian rows follow the
+    articulation's joint order, which need not be the order of the body force array.
+    """
+
+    def __init__(self, model: ModelView, binding: BindingArticulation, dt: float) -> None:
+        if not binding.system.floating_base or model.articulation_count != binding.world_count:
+            raise ValueError("A coupled SolverNeRD entry requires one floating-base articulation per world")
+        self.model = model
+        self.prediction = model.state()
+        # Fold the implicit drives into the impulse response without changing the checkpoint's
+        # model or the physical armature seen by the other solvers.
+        inertia = ModelView(model, "implicit_drives")
+        armature = wp.to_torch(model.joint_armature)
+        damping = wp.to_torch(model.joint_target_kd)
+        stiffness = wp.to_torch(model.joint_target_ke)
+        inertia.joint_armature = wp.from_torch(armature + dt * (damping + dt * stiffness))
+        self.response = JointSpaceResponse(inertia)
+        n = model.articulation_count
+        width = model.max_dofs_per_articulation
+        rows = 6 * model.max_joints_per_articulation
+        self.jacobian = wp.empty((n, rows, width), dtype=float, device=model.device)
+        self.subspaces = wp.empty(model.joint_dof_count, dtype=wp.spatial_vector, device=model.device)
+        self.order = wp.to_torch(model.joint_child)
+        self.wrenches = torch.empty((model.joint_count, 6), device=self.order.device)
+        self.mobility = torch.empty((n, width, rows), device=self.order.device)
+        self.acceleration = torch.empty((n, width, 1), device=self.order.device)
+
+        # Use the mean translational diagonal of J H^-1 J^T, as a light foot can have
+        # much more inertia behind it than the mass of the foot alone.
+        state = self.prediction
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        self.refresh(state)
+        diagonal = (wp.to_torch(self.jacobian) * self.mobility.transpose(1, 2)).sum(-1).view(-1, 6)
+        mass = wp.to_torch(model.body_mass)
+        self.mass = torch.empty_like(mass)
+        self.mass[self.order] = diagonal[:, :3].mean(1).clamp_min(1.0e-8).reciprocal()
+        torch.maximum(self.mass, mass, out=self.mass)
+
+    def refresh(self, state: newton.State) -> None:
+        """Freeze the mass matrix and Jacobian at the beginning of this frame."""
+        self.response.refresh(state)
+        newton.eval_jacobian(self.model, state, J=self.jacobian, joint_S_s=self.subspaces)
+        torch.bmm(
+            wp.to_torch(self.response.inverse_blocks), wp.to_torch(self.jacobian).transpose(1, 2), out=self.mobility
+        )
+
+    def apply(self, state_in: newton.State, state_out: newton.State, dt: float) -> None:
+        """Apply H^-1 J^T f to the free prediction, never to the previous iterate."""
+        model = self.model
+        forces = wp.to_torch(state_in.body_f)
+        torch.index_select(forces, 0, self.order, out=self.wrenches)
+        wrench = self.wrenches.view(model.articulation_count, -1, 1)
+        torch.bmm(self.mobility, wrench, out=self.acceleration)
+        wp.launch(
+            _correct_prediction,
+            dim=model.articulation_count,
+            inputs=[
+                wp.from_torch(self.acceleration.squeeze(-1)),
+                self.prediction.joint_q,
+                self.prediction.joint_qd,
+                model.articulation_start,
+                model.joint_child,
+                model.joint_X_c,
+                model.body_com,
+                dt,
+            ],
+            outputs=[state_out.joint_q, state_out.joint_qd],
+            device=model.device,
+        )
+
+
+@wp.kernel(enable_backward=False)
+def _correct_prediction(
+    acceleration: wp.array2d[float],
+    q: wp.array[float],
+    qd: wp.array[float],
+    start: wp.array[int],
+    child: wp.array[int],
+    child_frame: wp.array[wp.transform],
+    com: wp.array[wp.vec3],
+    dt: float,
+    out_q: wp.array[float],
+    out_qd: wp.array[float],
+):
+    """Integrate the velocity correction about the root COM in its parent joint frame."""
+    w = wp.tid()
+    n = acceleration.shape[1]
+    # Binding validates the same free joint followed by scalar and fixed joints in every world.
+    a, b = w * (n + 1), w * n
+    for k in range(n):
+        dv = dt * acceleration[w, k]
+        out_qd[b + k] = qd[b + k] + dv
+        if k >= 6:
+            out_q[a + k + 1] = q[a + k + 1] + dt * dv
+    linear = wp.vec3(acceleration[w, 0], acceleration[w, 1], acceleration[w, 2])
+    angular = wp.vec3(acceleration[w, 3], acceleration[w, 4], acceleration[w, 5])
+    rotation = wp.quat(q[a + 3], q[a + 4], q[a + 5], q[a + 6])
+    corrected = rotation
+    magnitude = wp.length(angular)
+    if magnitude > 0.0:
+        delta = wp.quat_from_axis_angle(angular / magnitude, dt * dt * magnitude)
+        corrected = wp.normalize(delta * rotation)
+    root = start[w]
+    offset = wp.transform_point(wp.transform_inverse(child_frame[root]), com[child[root]])
+    shift = dt * dt * linear + (wp.quat_rotate(rotation, offset) - wp.quat_rotate(corrected, offset))
+    for k in range(3):
+        out_q[a + k] = q[a + k] + shift[k]
+        out_q[a + 3 + k] = corrected[k]
+    out_q[a + 6] = corrected[3]
 
 
 @wp.kernel(enable_backward=False)

@@ -6,10 +6,116 @@
 Coupling
 ========
 
-Standalone :class:`SolverNeRD` evolves only the robot and leaves all other bodies untouched, so it cannot simulate a
-robot pushing, grasping, or lifting dynamic objects that push back.
+Choose the solver that matches the quantity your model predicts.
 
-**Two-way coupling** solves this by splitting responsibilities between the neural model and MuJoCo Warp:
+* :class:`SolverNeRD` predicts the next robot state. By default it leaves other bodies
+  untouched. For a floating robot you can add a single exchange of contact impulses
+  with a free object or use Newton's iterative contact solver.
+* :class:`SolverNeRDMuJoCo` predicts free accelerations for a fixed-base robot.
+  MuJoCo Warp solves constraints and integrates the whole scene.
+
+Couple a state prediction to an object
+---------------------------------------
+
+Start with a :class:`~newton_neural.predictions.PredictionStateIncrement` checkpoint
+trained on the robot alone. The predicted base pose, joint positions and velocities
+already account for ground support. Each control frame has one model evaluation.
+The control policy supplies joint targets and is separate from the dynamics model.
+
+Use a floating articulation whose model can predict without reading collision rows.
+For example, height probes on flat ground can run alongside collision detection.
+A model that needs the detected contacts cannot do this. Keep the checkpoint's
+frame duration and use collision shapes with enough detection range to cover one
+frame of approach. Both methods sample contact geometry on the incoming state.
+They can miss fast crossings between samples.
+
+Single exchange
+^^^^^^^^^^^^^^^
+
+With Newton's experimental ``FloatingBaseCoupling``, each world has one robot and
+one free object. The object can have multiple collision shapes. Its mass and inertia,
+the robot topology and gravity must be the same across worlds.
+
+.. code-block:: python
+
+    import newton
+    from newton.solvers.experimental.coupled import FloatingBaseCoupling
+    from newton_neural.solvers import SolverNeRD
+
+    solver = SolverNeRD(
+        model,
+        checkpoint,
+        articulation="robot",
+        coupling=FloatingBaseCoupling(),
+        collision_pipeline=newton.CollisionPipeline(model),
+        overlap_inference=True,
+    )
+    solver.step(state_in, state_out, control, None, solver.nerd.frame_dt)
+
+The solver owns the contact buffer in this example. On CUDA, collision detection and
+the first stage of the object solve can run alongside prediction. To provide your own
+contacts, omit both ``collision_pipeline`` and ``overlap_inference`` and pass unreduced
+contacts from ``state_in`` to ``step``.
+
+MuJoCo Warp advances only the object. Newton uses the predicted motion of each
+contact point in the object solve. It applies the opposite impulse to the predicted
+robot, accounting for motion of the whole robot and treating the joints along the
+contact path independently. A final translation of the robot reduces residual
+overlap. This is an approximation, especially for simultaneous contacts. It does
+not enforce joint limits on the correction. The corrected state is the input to
+the next frame. Without an object impulse the robot keeps its original prediction.
+
+Iterative exchange
+^^^^^^^^^^^^^^^^^^
+
+For Newton's ``SolverCoupledADMM``, make :class:`SolverNeRD` the robot entry and
+assign the object's bodies and joints to a separate solver. The robot's model view
+must contain one floating articulation per world. Leave collision detection and
+contact exchange to the outer solver. The following uses the global body and joint
+indices recorded when constructing the model.
+
+.. code-block:: python
+
+    from newton.solvers.experimental.coupled import SolverCoupled, SolverCoupledADMM
+
+    entries = [
+        SolverCoupled.Entry(
+            "robot",
+            lambda view: SolverNeRD(view, checkpoint, articulation="robot", use_cuda_graph=False),
+            bodies=robot_bodies,
+            joints=robot_joints,
+        ),
+        SolverCoupled.Entry(
+            "object", newton.solvers.SolverMuJoCo, bodies=object_bodies, joints=object_joints
+        ),
+    ]
+    config = SolverCoupledADMM.Config(
+        contact_pairs=[SolverCoupledADMM.ContactPair(source="robot", destination="object")],
+    )
+    solver = SolverCoupledADMM(model, entries=entries, coupling=config)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    solver.prepare_contacts(contacts)
+    dt = solver.solver("robot").nerd.frame_dt
+    pipeline.collide(state_in, contacts, dt=dt)
+    solver.step(state_in, state_out, control, contacts, dt)
+
+Newton updates the contact forces and repeats the object solve. On each iteration
+the robot entry applies the current wrenches to the same cached prediction. It
+uses the full joint-space inertia and the body Jacobian at the start of the frame,
+including a diagonal contribution from the implicit drives. Network history advances
+once. Keep the robot entry at one substep per frame.
+
+This resolves interactions between joints that the single exchange approximates,
+but the response stays linearized during the frame. The result depends on timestep,
+contact geometry, penalty and iteration count. Check penetration and object motion
+on your scene before choosing between methods. Neither method trains the predictor
+to handle a new sustained load.
+
+Couple free accelerations
+-------------------------
+
+The fixed-base path splits the work between the model and MuJoCo Warp.
 
 - The neural model predicts the robot's **free-space joint acceleration** (``joint_qdd_free``): its acceleration
   from internal dynamics, drives, and gravity *before* contacts and joint limits act.
@@ -25,36 +131,6 @@ robot pushing, grasping, or lifting dynamic objects that push back.
 
 Because the label is captured *before* constraint resolution, you record and train on the robot alone. No scene
 objects are needed during training, and the trained model generalizes to arbitrary objects at deployment.
-
-Standalone vs. two-way coupling
--------------------------------
-
-.. list-table::
-   :widths: 22 39 39
-   :header-rows: 1
-
-   * -
-     - Standalone (:class:`SolverNeRD`)
-     - Two-way (:class:`SolverNeRDMuJoCo`)
-   * - Prediction
-     - :class:`~newton_neural.predictions.PredictionStateIncrement`
-     - :class:`~newton_neural.predictions.PredictionFreeMotion`
-   * - Dynamic objects
-     - Not moved by the robot
-     - Full two-way interaction (robot pushes objects and feels reaction forces)
-   * - Contact resolution
-     - Learned by the network via contact input
-     - Analytical constraint solve in MuJoCo Warp
-   * - Robot base
-     - Fixed or floating
-     - Fixed only
-   * - Step cost
-     - One network forward pass *(fast)*
-     - Roughly one MuJoCo Warp step
-
-Use **standalone** mode for speed (e.g., locomotion on static terrain). Use **two-way coupling** for manipulation
-when you want a learned robot dynamics model (e.g., capturing complex drives or real-world fine-tuning) inside an
-analytical contact solver, not for step-time speedup over MuJoCo Warp.
 
 1. Record free accelerations on the robot alone
 -----------------------------------------------

@@ -9,11 +9,13 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 import newton
 import numpy as np
 import torch
 import warp as wp
+from newton.solvers.experimental import coupled
 from torch import Tensor
 
 from newton_neural import Frames, NewtonNeuralWarning
@@ -21,7 +23,7 @@ from newton_neural._src.core import rotation as rot
 from newton_neural._src.systems.articulation_binding import BindingArticulation
 from newton_neural.contacts import ContactInputBase, ContactInputProbes, ContactInputSet, ContactSensorBase
 from newton_neural.data import SimulationNewton
-from newton_neural.models import FlashNeRD, Precision
+from newton_neural.models import FlashNeRD, NeRDBase, Precision
 from newton_neural.predictions import PredictionFreeMotion
 from newton_neural.solvers import SolverNeRD
 from newton_neural.systems import SystemArticulation
@@ -718,6 +720,102 @@ def test_notify_model_changed(test: unittest.TestCase, device: torch.device) -> 
     test.assertEqual(len(unseen), 10)
 
 
+def _stationary_quadruped(device: torch.device) -> NeRDBase:
+    """Zero the state increments so any change in velocity must come from contact."""
+    nerd = make_nerd("quadruped", device).eval()
+    with torch.no_grad():
+        for parameter in nerd.parameters():
+            parameter.zero_()
+        nerd.output_normalizer.mean.zero_()
+    return nerd
+
+
+def test_fast_coupling(test: unittest.TestCase, device: torch.device) -> None:
+    """Run a speculative impact and a miss in the same in-place graph across resets."""
+    if not hasattr(coupled, "FloatingBaseCoupling"):
+        test.skipTest("Requires Newton's experimental floating-base coupling")
+    model = fixtures.quadruped_with_box_model(2, device)
+    solver = SolverNeRD(
+        model,
+        _stationary_quadruped(device),
+        articulation="quadruped",
+        compile=False,
+        coupling=coupled.FloatingBaseCoupling(nconmax=16),
+        collision_pipeline=newton.CollisionPipeline(model, speculative_contact_gap_max=0.08),
+        overlap_inference=True,
+    )
+    obs = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=solver.contacts)
+    state = model.state()
+    for hit in (0, 1, 0):
+        solver.reset(state)
+        q = wp.to_torch(state.joint_q).view(2, -1)
+        v = wp.to_torch(state.joint_qd).view(2, -1)
+        q[hit, :3] = q[hit, 7:10] + torch.tensor([0.416, 0.0, 0.0], device=device)
+        v[:, 0] = -2.0
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        solver.step(state, state, None, None, FRAME_DT, observables=obs)
+        test.assertGreater(v[hit, 0].item(), -2.0)
+        test.assertLess(v[hit, 6].item(), 0)
+        test.assertEqual(v[1 - hit, 0].item(), -2.0)
+        test.assertEqual(v[1 - hit, 6].item(), 0.0)
+        # On the free body's contact rows the solver reports the solved wrench.
+        contacts = solver.contacts
+        n = int(contacts.rigid_contact_count.numpy()[0])
+        bodies = model.shape_body.numpy()
+        box = hit * model.body_count // 2
+        a = bodies[contacts.rigid_contact_shape0.numpy()[:n]]
+        b = bodies[contacts.rigid_contact_shape1.numpy()[:n]]
+        signs = (a == box).astype(float) - (b == box)
+        impulse = FRAME_DT * (signs @ obs.contact_f.numpy()[:n, 0])
+        test.assertAlmostEqual(impulse, model.body_mass.numpy()[box] * (v[hit, 0].item() + 2.0), places=4)
+
+
+def test_admm_coupling(test: unittest.TestCase, device: torch.device) -> None:
+    """Check that multiple ADMM iterations give a reaction but consume a single history frame."""
+    model = fixtures.quadruped_with_box_model(2, device)
+    nerd = _stationary_quadruped(device)
+    boxes = [0, model.body_count // 2]
+    robot = [i for i in range(model.body_count) if i not in boxes]
+    entries = [
+        coupled.SolverCoupled.Entry(
+            "robot",
+            lambda view: SolverNeRD(view, nerd, articulation="quadruped", compile=False, use_cuda_graph=False),
+            bodies=robot,
+            joints=robot,
+        ),
+        coupled.SolverCoupled.Entry("box", newton.solvers.SolverMuJoCo, bodies=boxes, joints=boxes),
+    ]
+    admm = coupled.SolverCoupledADMM
+    solver = admm(
+        model,
+        entries=entries,
+        coupling=admm.Config(
+            iterations=3, rho=16.0, baumgarte=0.5, contact_pairs=[admm.ContactPair(source="robot", destination="box")]
+        ),
+    )
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    solver.prepare_contacts(contacts)
+    state, result = model.state(), model.state()
+    q = wp.to_torch(state.joint_q).view(2, -1)
+    q[0, :3] = q[0, 7:10] + torch.tensor([0.399, 0.0, 0.0], device=device)
+    wp.to_torch(state.joint_qd).view(2, -1)[:, 0] = -2.0
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    pipeline.collide(state, contacts, dt=FRAME_DT)
+    stepper = solver.solver("robot").stepper
+    control = model.control()
+    with mock.patch.object(stepper, "step", wraps=stepper.step) as predict:
+        solver.step(state, result, control, contacts, FRAME_DT)
+        test.assertEqual(predict.call_count, 1)
+        pipeline.collide(result, contacts, dt=FRAME_DT)
+        solver.step(result, state, control, contacts, FRAME_DT)
+        test.assertEqual(predict.call_count, 2)
+    v = result.joint_qd.numpy().reshape(2, -1)
+    test.assertGreater(v[0, 0], -2.0)
+    test.assertLess(v[0, 6], 0.0)
+    test.assertEqual(v[1, 6], 0.0)
+
+
 class TestSolverNeRD(unittest.TestCase):
     """The solver against the eager model, on every device."""
 
@@ -763,6 +861,8 @@ for layout, same_state in (("two_states", False), ("in_place", True)):
         in_place=same_state,
     )
 for function in (
+    test_admm_coupling,
+    test_fast_coupling,
     test_model_control,
     test_repr,
     test_dt_mismatch,
